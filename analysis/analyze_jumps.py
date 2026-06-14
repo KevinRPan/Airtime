@@ -45,6 +45,16 @@ def load_session(session_dir: str) -> dict:
         df["Gravity_Mag"] = np.sqrt(
             df["Gravity_X"]**2 + df["Gravity_Y"]**2 + df["Gravity_Z"]**2
         )
+        # Total specific force = what the accelerometer physically measures
+        # (userAcceleration + gravity, in G). At rest this is ~1.0G; during
+        # genuine freefall it collapses toward 0G. This is the reliable
+        # weightlessness signature -- userAcceleration magnitude alone stays
+        # near 1.0G in freefall because it equals -gravity.
+        df["SpecificForce_Mag"] = np.sqrt(
+            (df["UserAccel_X"] + df["Gravity_X"])**2 +
+            (df["UserAccel_Y"] + df["Gravity_Y"])**2 +
+            (df["UserAccel_Z"] + df["Gravity_Z"])**2
+        )
         df["Time_s"] = df["Timestamp"] - df["Timestamp"].iloc[0]
         data["sensors"] = df
     else:
@@ -81,64 +91,82 @@ def detect_jumps_offline(df: pd.DataFrame,
                          takeoff_threshold: float = 1.5,
                          landing_threshold: float = 2.5,
                          min_airtime_s: float = 0.2,
-                         freefall_ceiling: float = 0.4,
+                         freefall_ceiling: float = 0.3,
+                         max_loading_s: float = 0.4,
+                         max_airtime_s: float = 5.0,
                          sample_rate: float = 50.0) -> list[dict]:
     """
     Offline jump detection using the same state machine as the watch app.
 
+    The detector tracks three states:
+
+        ground   -> loading:  a push-off spike drives userAcceleration above
+                              ``takeoff_threshold`` (the compression before
+                              leaving the ground).
+        loading  -> airborne: total specific force collapses below
+                              ``freefall_ceiling`` (genuine weightlessness).
+                              If freefall never arrives within ``max_loading_s``
+                              the candidate is discarded as a carve/bump.
+        airborne -> ground:   an impact drives specific force above
+                              ``landing_threshold``. Airtime is measured from
+                              the start of freefall to the impact.
+
     Returns a list of detected jump dicts with:
-        start_idx, end_idx, duration_s, yaw_degrees, peak_accel
+        start_idx, end_idx, start_time, end_time, duration_s,
+        yaw_degrees, peak_accel, landing_impact
     """
     accel_mag = df["UserAccel_Mag"].values
+    force_mag = df["SpecificForce_Mag"].values
     rotation_z = df["RotationRate_Z"].values
     timestamps = df["Time_s"].values
+    n = len(accel_mag)
 
     jumps = []
-    state = "ground"  # ground | potential_takeoff | airborne
-    jump_start_idx = 0
+    state = "ground"  # ground | loading | airborne
+    loading_start_idx = 0
+    freefall_start_idx = 0
     accumulated_yaw = 0.0
+    peak_force = 0.0
 
-    for i in range(len(accel_mag)):
+    for i in range(n):
+        dt = timestamps[i] - timestamps[i - 1] if i > 0 else 1.0 / sample_rate
+
         if state == "ground":
             if accel_mag[i] > takeoff_threshold:
-                state = "potential_takeoff"
-                jump_start_idx = i
+                state = "loading"
+                loading_start_idx = i
                 accumulated_yaw = 0.0
+                peak_force = force_mag[i]
 
-        elif state == "potential_takeoff":
-            dt = timestamps[i] - timestamps[i - 1] if i > 0 else 1.0 / sample_rate
-            accumulated_yaw += rotation_z[i] * dt
-
-            if accel_mag[i] < freefall_ceiling:
+        elif state == "loading":
+            peak_force = max(peak_force, force_mag[i])
+            if force_mag[i] < freefall_ceiling:
                 state = "airborne"
-
-            elapsed = timestamps[i] - timestamps[jump_start_idx]
-            if elapsed > 0.5 and accel_mag[i] > takeoff_threshold:
+                freefall_start_idx = i
+            elif timestamps[i] - timestamps[loading_start_idx] > max_loading_s:
+                # Never went weightless: not a jump.
                 state = "ground"
 
         elif state == "airborne":
-            dt = timestamps[i] - timestamps[i - 1] if i > 0 else 1.0 / sample_rate
-            accumulated_yaw += rotation_z[i] * dt
+            if 0 < dt < 0.1:
+                accumulated_yaw += rotation_z[i] * dt
+            peak_force = max(peak_force, force_mag[i])
+            airtime = timestamps[i] - timestamps[freefall_start_idx]
 
-            elapsed = timestamps[i] - timestamps[jump_start_idx]
-
-            if accel_mag[i] > landing_threshold and elapsed > min_airtime_s * 0.5:
-                if elapsed >= min_airtime_s:
-                    yaw_deg = np.degrees(accumulated_yaw)
-                    peak = accel_mag[jump_start_idx:i + 1].max()
+            if force_mag[i] > landing_threshold:
+                if airtime >= min_airtime_s:
                     jumps.append({
-                        "start_idx": jump_start_idx,
+                        "start_idx": freefall_start_idx,
                         "end_idx": i,
-                        "start_time": timestamps[jump_start_idx],
+                        "start_time": timestamps[freefall_start_idx],
                         "end_time": timestamps[i],
-                        "duration_s": elapsed,
-                        "yaw_degrees": yaw_deg,
-                        "peak_accel": peak,
-                        "landing_impact": accel_mag[i],
+                        "duration_s": airtime,
+                        "yaw_degrees": np.degrees(accumulated_yaw),
+                        "peak_accel": peak_force,
+                        "landing_impact": force_mag[i],
                     })
                 state = "ground"
-
-            if elapsed > 5.0:
+            elif airtime > max_airtime_s:
                 state = "ground"
 
     return jumps
@@ -148,28 +176,34 @@ def detect_jumps_offline(df: pd.DataFrame,
 
 def plot_session_overview(df: pd.DataFrame, jumps: list[dict],
                           takeoff_threshold: float = 1.5,
-                          landing_threshold: float = 2.5):
+                          landing_threshold: float = 2.5,
+                          freefall_ceiling: float = 0.3):
     """Plot full session overview with detected jumps highlighted."""
     fig, axes = plt.subplots(3, 1, figsize=(16, 10), sharex=True)
 
     time = df["Time_s"].values
 
-    # Plot 1: User Acceleration Magnitude
+    # Plot 1: Specific force (what drives freefall/landing detection) and the
+    # user-acceleration spike used for takeoff.
     ax = axes[0]
-    ax.plot(time, df["UserAccel_Mag"], linewidth=0.5, color="steelblue",
+    ax.plot(time, df["SpecificForce_Mag"], linewidth=0.6, color="darkslateblue",
+            label="Specific Force |userAccel+gravity|")
+    ax.plot(time, df["UserAccel_Mag"], linewidth=0.4, color="steelblue", alpha=0.6,
             label="UserAccel Magnitude")
     ax.axhline(y=takeoff_threshold, color="green", linestyle="--", alpha=0.7,
                label=f"Takeoff Threshold ({takeoff_threshold}G)")
     ax.axhline(y=landing_threshold, color="red", linestyle="--", alpha=0.7,
                label=f"Landing Threshold ({landing_threshold}G)")
+    ax.axhline(y=freefall_ceiling, color="orange", linestyle=":", alpha=0.8,
+               label=f"Freefall Ceiling ({freefall_ceiling}G)")
 
     for j in jumps:
         t0 = j["start_time"]
         t1 = j["end_time"]
         ax.axvspan(t0, t1, alpha=0.2, color="gold")
 
-    ax.set_ylabel("Acceleration (G)")
-    ax.set_title("User Acceleration Magnitude")
+    ax.set_ylabel("Force (G)")
+    ax.set_title("Specific Force & User Acceleration")
     ax.legend(loc="upper right", fontsize=8)
     ax.grid(True, alpha=0.3)
 
@@ -218,10 +252,12 @@ def plot_jump_detail(df: pd.DataFrame, jump: dict, context_s: float = 1.0,
 
     # Acceleration
     ax = axes[0]
-    ax.plot(time, segment["UserAccel_Mag"], linewidth=1, color="steelblue",
-            label="Magnitude")
+    ax.plot(time, segment["SpecificForce_Mag"], linewidth=1.2, color="darkslateblue",
+            label="Specific Force")
+    ax.plot(time, segment["UserAccel_Mag"], linewidth=0.8, color="steelblue",
+            alpha=0.6, label="UserAccel Magnitude")
     ax.axvline(x=jump["start_time"], color="green", linestyle="-", alpha=0.8,
-               label="Takeoff")
+               label="Freefall start")
     ax.axvline(x=jump["end_time"], color="red", linestyle="-", alpha=0.8,
                label="Landing")
     ax.axvspan(jump["start_time"], jump["end_time"], alpha=0.15, color="gold")

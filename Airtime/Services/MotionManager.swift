@@ -15,9 +15,13 @@ class MotionManager: NSObject, ObservableObject {
     @Published private(set) var peakAcceleration: Double = 0
     @Published private(set) var recentAccelerations: [Double] = []
     
-    // Jump detection thresholds
-    private let jumpThreshold: Double = 0.3
-    private let landingThreshold: Double = -0.4
+    // Jump detection thresholds (tunable from the settings sheet)
+    private(set) var jumpThreshold: Double = 0.3
+    private(set) var landingThreshold: Double = -0.4
+
+    // Valid airtime bounds (seconds). Jumps outside this window are discarded.
+    private let minimumJumpDuration: TimeInterval = 0.2
+    private let maximumJumpDuration: TimeInterval = 5.0
     
     // Add altimeter properties
     private let altimeter = CMAltimeter()
@@ -79,6 +83,14 @@ class MotionManager: NSObject, ObservableObject {
     func clearJumps() {
         recentJumps.removeAll()
         currentJump = nil
+    }
+
+    func updateJumpThreshold(_ value: Double) {
+        jumpThreshold = value
+    }
+
+    func updateLandingThreshold(_ value: Double) {
+        landingThreshold = value
     }
     
     func startTracking() {
@@ -290,14 +302,20 @@ class MotionManager: NSObject, ObservableObject {
         }
         
         let height = peakAltitude > 0 ? peakAltitude : calculateHeightFromAcceleration(airTime)
-        
+
+        // Surface horizontal motion when GPS gave us a takeoff speed.
+        let horizontalSpeed = takeoffSpeed > 0 ? takeoffSpeed : nil
+        let jumpDistance = horizontalSpeed.map { $0 * airTime }
+
         return JumpData(
             height: height,
             airTime: airTime,
             timestamp: startTime,
             accelerationSamples: accelerationSamples,
             takeoffIndex: takeoffIndex,
-            landingIndex: accelerationSamples.count - 1
+            landingIndex: accelerationSamples.count - 1,
+            horizontalSpeed: horizontalSpeed,
+            jumpDistance: jumpDistance
         )
     }
     

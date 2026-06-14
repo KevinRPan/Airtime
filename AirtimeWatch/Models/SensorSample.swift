@@ -17,6 +17,17 @@ struct SensorSample: Identifiable {
         sqrt(userAccelX * userAccelX + userAccelY * userAccelY + userAccelZ * userAccelZ)
     }
 
+    /// Total specific force the accelerometer measures (userAcceleration +
+    /// gravity), in G. ~1.0 at rest, collapses toward 0 during genuine
+    /// freefall. This is the reliable weightlessness signal -- userAcceleration
+    /// magnitude alone stays near 1.0G in freefall because it equals -gravity.
+    var specificForceMagnitude: Double {
+        let x = userAccelX + gravityX
+        let y = userAccelY + gravityY
+        let z = userAccelZ + gravityZ
+        return sqrt(x * x + y * y + z * z)
+    }
+
     var csvRow: String {
         String(format: "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f",
                timestamp,

@@ -8,4 +8,6 @@ struct JumpData: Identifiable {
     let accelerationSamples: [Double]
     let takeoffIndex: Int
     let landingIndex: Int
+    var horizontalSpeed: Double? = nil  // m/s at takeoff, if known
+    var jumpDistance: Double? = nil     // meters travelled while airborne, if known
 } 

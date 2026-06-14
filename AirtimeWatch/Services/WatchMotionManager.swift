@@ -22,16 +22,20 @@ class WatchMotionManager: ObservableObject {
     private let bufferCapacity = 300 // ~3-5 seconds at 50-100Hz
 
     // MARK: - Detection Thresholds
-    var takeoffThreshold: Double = 1.5   // G-force for takeoff spike
-    var landingThreshold: Double = 2.5   // G-force for landing impact
+    var takeoffThreshold: Double = 1.5   // userAccel G-force spike for push-off
+    var landingThreshold: Double = 2.5   // specific-force G for landing impact
     var minimumAirtime: TimeInterval = 0.2 // 200ms minimum freefall
-    var freefallAccelCeiling: Double = 0.4 // userAccel magnitude near 0 during freefall
+    var freefallForceCeiling: Double = 0.3 // specific force near 0 during freefall
+    var maxLoadingTime: TimeInterval = 0.4 // give up if freefall never arrives
+    var maxAirtime: TimeInterval = 5.0     // safety cap on a single flight
 
     // MARK: - Private Properties
     private let motionManager = CMMotionManager()
     private let sampleRate: TimeInterval = 1.0 / 50.0 // 50Hz target
     private var sessionStartTime: Date?
     private var jumpStartTime: Date?
+    private var loadingStartTimestamp: TimeInterval?
+    private var freefallStartTimestamp: TimeInterval?
     private var jumpSamples: [SensorSample] = []
     private var accumulatedYawRadians: Double = 0
     private var lastGyroTimestamp: TimeInterval?
@@ -150,34 +154,41 @@ class WatchMotionManager: ObservableObject {
     // MARK: - State Machine
 
     private func checkForTakeoff(_ sample: SensorSample) {
-        // Detect sharp positive spike in acceleration magnitude > takeoff threshold
+        // Detect the push-off: a sharp spike in user acceleration (the
+        // compression before the skis leave the ground).
         if sample.userAccelMagnitude > takeoffThreshold {
             detectionState = .potentialTakeoff
             jumpStartTime = Date()
+            loadingStartTimestamp = sample.timestamp
+            freefallStartTimestamp = nil
             jumpSamples.removeAll()
             jumpSamples.append(sample)
             accumulatedYawRadians = 0
-            lastGyroTimestamp = sample.timestamp
-            peakAccelDuringJump = sample.userAccelMagnitude
+            lastGyroTimestamp = nil
+            peakAccelDuringJump = sample.specificForceMagnitude
             statusText = "Takeoff detected"
         }
     }
 
     private func checkForAirborne(_ sample: SensorSample) {
         jumpSamples.append(sample)
-        integrateYaw(sample)
+        peakAccelDuringJump = max(peakAccelDuringJump, sample.specificForceMagnitude)
 
-        // Look for freefall signature: userAcceleration magnitude settling near 0
-        if sample.userAccelMagnitude < freefallAccelCeiling {
+        // Freefall signature: total specific force collapses toward zero
+        // (weightlessness). userAcceleration magnitude alone stays near 1G
+        // here because it equals -gravity, so it cannot be used for this.
+        if sample.specificForceMagnitude < freefallForceCeiling {
             detectionState = .airborne
+            freefallStartTimestamp = sample.timestamp
+            lastGyroTimestamp = sample.timestamp
             statusText = "Airborne"
+            return
         }
 
-        // If we get another big spike without ever going near-zero, it was noise
-        guard let startTime = jumpStartTime else { return }
-        let elapsed = Date().timeIntervalSince(startTime)
-        if elapsed > 0.5 && sample.userAccelMagnitude > takeoffThreshold {
-            // Likely not a real jump - reset
+        // If we never go weightless within the loading window, it was a carve
+        // or a bump rather than a real jump.
+        if let loadingStart = loadingStartTimestamp,
+           sample.timestamp - loadingStart > maxLoadingTime {
             resetToGround("Noise filtered")
         }
     }
@@ -185,22 +196,22 @@ class WatchMotionManager: ObservableObject {
     private func trackAirborne(_ sample: SensorSample) {
         jumpSamples.append(sample)
         integrateYaw(sample)
-        peakAccelDuringJump = max(peakAccelDuringJump, sample.userAccelMagnitude)
+        peakAccelDuringJump = max(peakAccelDuringJump, sample.specificForceMagnitude)
 
-        guard let startTime = jumpStartTime else { return }
-        let elapsed = Date().timeIntervalSince(startTime)
+        guard let freefallStart = freefallStartTimestamp else { return }
+        let airtime = sample.timestamp - freefallStart
 
         // Update status with live airtime
-        statusText = String(format: "Air: %.2fs", elapsed)
+        statusText = String(format: "Air: %.2fs", airtime)
 
-        // Check for landing: high-magnitude impact spike
-        if sample.userAccelMagnitude > landingThreshold && elapsed > minimumAirtime * 0.5 {
-            commitJump(duration: elapsed, landingImpact: sample.userAccelMagnitude)
+        // Landing: a high-magnitude impact spike in specific force.
+        if sample.specificForceMagnitude > landingThreshold {
+            commitJump(duration: airtime, landingImpact: sample.specificForceMagnitude)
             return
         }
 
-        // Safety timeout: if airborne for >5 seconds, something is wrong
-        if elapsed > 5.0 {
+        // Safety timeout: if airborne too long, something is wrong.
+        if airtime > maxAirtime {
             resetToGround("Timeout")
         }
     }
@@ -263,6 +274,8 @@ class WatchMotionManager: ObservableObject {
     private func resetToGround(_ reason: String?) {
         detectionState = .ground
         jumpStartTime = nil
+        loadingStartTimestamp = nil
+        freefallStartTimestamp = nil
         jumpSamples.removeAll()
         accumulatedYawRadians = 0
         lastGyroTimestamp = nil
